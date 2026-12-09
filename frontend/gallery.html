@@ -11,12 +11,11 @@
   <script src="/gallery.js?v=$js_version" defer></script>
 </head>
 <body>
-  <a class="skip-link" href="#featured-sites">跳到网站列表</a>
+  <a class="skip-link" href="#partner-clubs">跳到网站列表</a>
   <div class="gallery-shell">
     <header class="gallery-header">
       <a class="console-link" href="/hatchery" aria-label="返回 Hatchery 控制台"><svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="m14 6-6 6 6 6" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>炼丹社Hatchery</a>
       <nav class="gallery-nav" aria-label="网站分类">
-        <a href="#featured-sites">精选</a>
         <a href="#partner-clubs">合作社团</a>
         <a href="#other-sites">其他网站</a>
       </nav>
@@ -33,12 +32,6 @@
         </form>
       </div>
       <p class="sr-only" id="search-status" role="status" aria-live="polite"></p>
-      <section id="featured-sites" class="gallery-section featured-section" aria-labelledby="featured-heading" data-gallery-section>
-        <h2 id="featured-heading">炼丹社精选</h2>
-        <div class="site-grid featured-grid">$featured_cards</div>
-        <p class="section-empty" data-empty-default$featured_empty>暂无精选网站</p>
-        <p class="section-empty" data-empty-search hidden>没有匹配的精选网站</p>
-      </section>
       <section id="partner-clubs" class="gallery-section" aria-labelledby="partners-heading" data-gallery-section>
         <h2 id="partners-heading">合作社团</h2>
         <div class="site-grid partner-grid">$partner_cards</div>
