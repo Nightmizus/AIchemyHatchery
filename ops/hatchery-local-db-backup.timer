@@ -1,0 +1,10 @@
+[Unit]
+Description=Daily Hatchery local database backup
+
+[Timer]
+OnCalendar=daily
+RandomizedDelaySec=15min
+Persistent=true
+
+[Install]
+WantedBy=timers.target

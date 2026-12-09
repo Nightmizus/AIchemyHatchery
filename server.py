@@ -44,6 +44,7 @@ import site_files
 import gallery
 import ai_jobs
 import db_connections
+import local_storage
 import job_events
 from email.message import Message
 import login_links
@@ -96,7 +97,7 @@ def db_pool() -> db_connections.RetainedConnectionPool:
         with _DB_POOL_LOCK:
             if _DB_POOL is None:
                 pool = db_connections.RetainedConnectionPool(
-                    1, 8, NEON_DATABASE_URL,
+                    1, 8, local_storage.application_dsn(NEON_DATABASE_URL),
                     connect_timeout=3, keepalives=1, keepalives_idle=5,
                     keepalives_interval=2, keepalives_count=3, tcp_user_timeout=8000,
                 )
@@ -123,7 +124,10 @@ def pooled_connection(pool):
 
 @contextmanager
 def neon_db(autocommit: bool = False):
-    """Yield a pooled Neon PostgreSQL connection with RealDictCursor.
+    """Yield application PostgreSQL (local when HATCHERY_DATABASE_URL is set).
+
+    The historical function name remains for integrations. In local mode only
+    the two foreign account tables reach Neon; all application tables are local.
 
     空闲较久的连接才探活；Neon 断掉空闲连接时 rollback() 会立刻抛错，
     这里丢弃旧连接、换一条新连接重试一次，避免把偶发断连暴露给用户。
@@ -816,6 +820,7 @@ def published_site_slugs_on_disk() -> dict[str, str]:
 def initialize_database() -> None:
     if not NEON_DATABASE_URL:
         sys.exit("缺少 Neon 连接串：请设置 NEON_DATABASE_URL 环境变量，或在 ~/Project/sdszwebsite/.env 写入 DATABASE_URL=...")
+    local_storage.verify_configured_database(neon_db)
     # "User" 属于 sdszwebsite，禁止 CREATE/ALTER。
     ddl = """
     CREATE TABLE IF NOT EXISTS hatchery_user_extras(
@@ -965,7 +970,7 @@ def initialize_database() -> None:
             for statement in ddl.split(";"):
                 if statement.strip():
                     cur.execute(statement)
-            cur.execute(login_links.SCHEMA)
+            cur.execute(local_storage.login_link_schema(login_links.SCHEMA))
             cur.execute(personal_api.SCHEMA)
         gallery.initialize(conn, published_site_slugs_on_disk())
     AI_JOB_STORE.initialize()
