@@ -1,7 +1,40 @@
+// Editable source; rebuild the served bundle with: python3 scripts/build_auth.py
 (() => {
   'use strict';
 
   const authState = { user: null, ready: false, mode: 'login' };
+  const credentialPaths = new Map([
+    ['/api/auth/login', 'login'], ['/api/auth/change-password', 'change-password'],
+  ]);
+
+  function base64url(bytes) {
+    return btoa(String.fromCharCode(...new Uint8Array(bytes))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+  }
+
+  async function encryptCredentials(purpose, payload) {
+    if (!window.isSecureContext || !window.crypto?.subtle) {
+      throw new Error('请使用支持安全加密的浏览器，通过 HTTPS 登录');
+    }
+    const challenge = await request('/api/auth/challenge', { method: 'POST', body: { purpose } });
+    const crypto = window.crypto.subtle;
+    const publicKey = await crypto.importKey('jwk', challenge.publicKey, { name: 'RSA-OAEP', hash: 'SHA-256' }, false, ['encrypt']);
+    const key = await crypto.generateKey({ name: 'AES-GCM', length: 256 }, true, ['encrypt']);
+    const encoder = new TextEncoder();
+    // JWE Compact Serialization: RSA-OAEP-256 wraps a fresh AES-256-GCM key.
+    // The authenticated protected header carries the one-use challenge ID.
+    const protectedHeader = base64url(encoder.encode(JSON.stringify({ alg: 'RSA-OAEP-256', enc: 'A256GCM', kid: challenge.challenge })));
+    const iv = window.crypto.getRandomValues(new Uint8Array(12));
+    const plaintext = encoder.encode(JSON.stringify(payload));
+    const rawKey = new Uint8Array(await crypto.exportKey('raw', key));
+    try {
+      const wrappedKey = await crypto.encrypt({ name: 'RSA-OAEP' }, publicKey, rawKey);
+      const encrypted = new Uint8Array(await crypto.encrypt({ name: 'AES-GCM', iv, additionalData: encoder.encode(protectedHeader), tagLength: 128 }, key, plaintext));
+      return { envelope: [protectedHeader, base64url(wrappedKey), base64url(iv), base64url(encrypted.slice(0, -16)), base64url(encrypted.slice(-16))].join('.') };
+    } finally {
+      plaintext.fill(0);
+      rawKey.fill(0);
+    }
+  }
 
   function safeReturnTarget() {
     const value = new URL(location.href).searchParams.get('returnTo');
@@ -16,15 +49,19 @@
   }
 
   async function request(path, options = {}) {
+    const target = new URL(path, location.origin);
+    if (target.origin !== location.origin) throw new Error('不允许向其他站点发送账号请求');
     const requestOptions = {
       method: options.method || 'GET',
       credentials: 'same-origin',
       cache: 'no-store',
-      headers: { Accept: 'application/json' },
+      headers: { Accept: 'application/json', 'X-Hatchery-Request': '1' },
+      redirect: 'error',
     };
     if (options.body !== undefined) {
       requestOptions.headers['Content-Type'] = 'application/json';
-      requestOptions.body = JSON.stringify(options.body);
+      const purpose = credentialPaths.get(target.pathname);
+      requestOptions.body = JSON.stringify(purpose ? await encryptCredentials(purpose, options.body) : options.body);
     }
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 30000);
@@ -243,10 +280,12 @@
   }
 
   async function submit(form) {
+    if (form.dataset.submitting === 'true') return;
     const mode = form.dataset.authForm;
     authError();
     form.querySelectorAll('.auth-field.invalid').forEach(field => field.classList.remove('invalid'));
     if (mode === 'register' ? !validateRegistration(form) : !validateLogin(form)) return;
+    form.dataset.submitting = 'true';
     setBusy(form, true, mode === 'register' ? '正在创建账号…' : '正在验证账号…');
     const data = new FormData(form);
     try {
@@ -272,6 +311,15 @@
       authError(error.message);
       form.querySelector('input[type="password"]')?.focus();
     } finally {
+      delete form.dataset.submitting;
+      form.querySelectorAll('input[name="password"], input[name="confirmPassword"]').forEach(input => {
+        input.value = '';
+        input.type = 'password';
+      });
+      form.querySelectorAll('[data-password-toggle]').forEach(button => {
+        button.textContent = '显示';
+        button.setAttribute('aria-pressed', 'false');
+      });
       setBusy(form, false, '');
     }
   }
@@ -279,9 +327,10 @@
   async function logout() {
     try {
       await request('/api/auth/logout', { method: 'POST', body: {} });
-    } finally {
       showGate();
       setMode('login');
+    } catch (error) {
+      window.dispatchEvent(new CustomEvent('alchemyhatchery:toast', { detail: { message: `退出失败：${error.message}，请重试` } }));
     }
   }
 
