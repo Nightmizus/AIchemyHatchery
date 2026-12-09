@@ -1,0 +1,9 @@
+[Unit]
+Description=Private backup of Hatchery local PostgreSQL
+After=postgresql@17-main.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 /usr/local/sbin/hatchery-local-db-backup
+UMask=0077
+TimeoutStartSec=660

@@ -105,7 +105,7 @@ def redeem(conn, token, ip_address="", user_agent=""):
 
 def _trusted_https(handler):
     return (handler.request_host() == "aichemy.club"
-            and handler.headers.get("X-Forwarded-Proto", "").strip().lower() == "https")
+            and handler.request_is_https())
 
 
 def handle_redeem(handler, database):
@@ -123,10 +123,9 @@ def handle_redeem(handler, database):
         return
     with database() as conn:
         result = redeem(conn, payload.get("token"),
-                        handler.headers.get("X-Real-IP", handler.client_address[0]),
+                        handler.client_ip(),
                         handler.headers.get("User-Agent", ""))
     if result is None:
-        handler.record_login_failure()
         handler.send_json({"error": "链接已过期、已使用或不可用，请申请新的授权链接"}, 410)
         return
     handler.send_json({"ok": True, "redirect": "/hatchery"}, headers={"Set-Cookie": result["cookie"]})

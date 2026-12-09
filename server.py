@@ -7,6 +7,7 @@ import html
 import json
 import hashlib
 import hmac
+import ipaddress
 import mimetypes
 import os
 import re
@@ -38,16 +39,16 @@ import urllib.request
 import urllib.error
 import urllib.parse as urlparse_mod
 
-from trusted_client_ip import client_ip
-
 import site_files
 import gallery
 import ai_jobs
 import db_connections
+import local_storage
 import job_events
 from email.message import Message
 import login_links
 import groovin_registration
+import auth_security
 import study_engine
 import personal_api
 import site_runtime
@@ -81,6 +82,7 @@ _DB_POOL_LOCK = threading.Lock()
 # instead of failing an accepted AI task before its model even starts.
 _DB_POOL_SLOTS = threading.BoundedSemaphore(8)
 _DB_POOL_WAIT_SECONDS = 8.0
+# Public website polling must leave database capacity for login and the console.
 _PUBLIC_BACKEND_SLOTS = threading.BoundedSemaphore(4)
 # 连接空闲超过这个秒数才补一次 SELECT 1 探活；每请求都探活等于每个接口多付一次
 # 新加坡往返（约 90ms），而那正是登录态接口慢的主因。
@@ -96,7 +98,7 @@ def db_pool() -> db_connections.RetainedConnectionPool:
         with _DB_POOL_LOCK:
             if _DB_POOL is None:
                 pool = db_connections.RetainedConnectionPool(
-                    1, 8, NEON_DATABASE_URL,
+                    1, 8, local_storage.application_dsn(NEON_DATABASE_URL),
                     connect_timeout=3, keepalives=1, keepalives_idle=5,
                     keepalives_interval=2, keepalives_count=3, tcp_user_timeout=8000,
                 )
@@ -123,7 +125,10 @@ def pooled_connection(pool):
 
 @contextmanager
 def neon_db(autocommit: bool = False):
-    """Yield a pooled Neon PostgreSQL connection with RealDictCursor.
+    """Yield application PostgreSQL (local when HATCHERY_DATABASE_URL is set).
+
+    The historical function name remains for integrations. In local mode only
+    the two foreign account tables reach Neon; all application tables are local.
 
     空闲较久的连接才探活；Neon 断掉空闲连接时 rollback() 会立刻抛错，
     这里丢弃旧连接、换一条新连接重试一次，避免把偶发断连暴露给用户。
@@ -243,11 +248,9 @@ SELECT (SELECT preview_id FROM hatchery_user_extras WHERE user_id = %s),
 AI_JOB_STORE = ai_jobs.JobStore(lambda: neon_db(), read_db=lambda: neon_db(autocommit=True))
 PERSONAL_API_STORE = personal_api.ConfigStore(lambda **kwargs: neon_db(**kwargs), ROOT)
 RUNTIME_LOCK = threading.Lock()
-LOGIN_ATTEMPTS: dict[str, list[float]] = {}
-LOGIN_ATTEMPTS_LOCK = threading.Lock()
-# 通用限流桶（按 "用途:标识" 计数），供验证码发送/校验等敏感接口使用
-RATE_BUCKETS: dict[str, list[float]] = {}
-RATE_BUCKETS_LOCK = threading.Lock()
+AUTH_LIMITER = auth_security.AttemptLimiter()
+AUTH_ENVELOPES = auth_security.CredentialEnvelopes()
+DUMMY_PASSWORD_HASH = "$2a$12$za1.vQf.3iQH5HltnMbzqOfFBZdLmew8nOKJWJaq7IhqcjZzSyXhy"
 # 管理员在面板里改 AI Key 时，.env 写入与 os.environ 更新必须串行
 AI_CONFIG_LOCK = threading.Lock()
 AI_KEY_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{6,199}$")
@@ -259,17 +262,7 @@ PREVIEW_ID_PATTERN = re.compile(r"^[A-Za-z0-9_-]{32}$")
 
 
 def rate_limit_hit(scope: str, identity: str, limit: int, window: float) -> bool:
-    """记录一次调用；window 秒内超过 limit 次返回 True（漏洞：敏感接口缺少限流）。"""
-    key = f"{scope}:{identity}"
-    now = time.time()
-    with RATE_BUCKETS_LOCK:
-        recent = [item for item in RATE_BUCKETS.get(key, []) if item > now - window]
-        recent.append(now)
-        RATE_BUCKETS[key] = recent
-        if len(RATE_BUCKETS) > 20_000:
-            for stale in [name for name, items in RATE_BUCKETS.items() if not items or items[-1] <= now - window]:
-                RATE_BUCKETS.pop(stale, None)
-        return len(recent) > limit
+    return not AUTH_LIMITER.allow((scope, identity, limit, window))
 # 发布路径会作为站点子域名（如 xxx.aichemy.club），必须是 DNS label 安全的小写形式（不允许连续短横线）
 SITE_SLUG_PATTERN = re.compile(r"^(?=.{3,32}$)[a-z0-9]+(?:-[a-z0-9]+)*$")
 RESERVED_SITE_SLUGS = frozenset({
@@ -319,7 +312,7 @@ AI_UPSTREAM_DEGRADED: dict | None = None
 # 前端静态文件统一放在 frontend/；对外 URL 仍是根路径（/styles.css…），由 handler 翻译
 FRONTEND_DIR = "frontend"
 AI_SOURCE_FILES = ("server.py", "frontend/index.html", "frontend/styles.css", "frontend/mica.css", "frontend/ai-chat.css", "frontend/motion.css", "frontend/auth.js", "frontend/script.js", "frontend/viewer.html", "frontend/viewer.js")
-PUBLIC_STATIC_PATHS = frozenset(("/index.html", "/styles.css", "/mica.css", "/ai-chat.css", "/motion.css", "/auth.js", "/script.js", "/site-preview.js", "/viewer.js", "/study.css", "/study.js", "/personal-api.js", "/markdown-it.min.js", "/ai-markdown.js", "/security.js", "/gallery.css", "/gallery.js"))
+PUBLIC_STATIC_PATHS = frozenset(("/index.html", "/styles.css", "/mica.css", "/ai-chat.css", "/motion.css", "/auth.min.js", "/script.js", "/site-preview.js", "/viewer.js", "/study.css", "/study.js", "/personal-api.js", "/markdown-it.min.js", "/ai-markdown.js", "/security.js", "/gallery.css", "/gallery.js"))
 # 这些资源在页面里一律带 ?v= 版本号引用，可以放心让浏览器/边缘长期缓存；
 # HTML 外壳（/ 与 /index.html）必须每次校验，否则发布与登录态更新会滞后。
 PUBLIC_STATIC_PATHS |= frozenset(gallery.PREVIEW_ASSETS.values()) | {'/job-stream.js', '/registration.js', '/registration.css'}
@@ -611,21 +604,35 @@ def json_time(value):
 
 def password_digest(password: str, salt: bytes | None = None, iterations: int = 0) -> tuple[str, str]:
     """bcrypt hash. Salt/iterations args kept for signature compat but unused."""
+    validate_new_password(password)
     hashed = bcrypt.hashpw(password.encode("utf-8"), bcrypt.gensalt(rounds=12))
     return "", hashed.decode("ascii")
 
 
 def password_matches(password: str, salt_hex: str, expected_hex: str, iterations: int = 0) -> bool:
     """Verify password against stored bcrypt hash."""
-    # 库里可能存着 NULL 或旧格式哈希；此处只能返回 False，不能抛异常（否则 500 泄露内部细节）
-    if not isinstance(expected_hex, str) or not expected_hex:
+    if not isinstance(password, str) or not 1 <= len(password) <= 128:
         return False
     try:
-        # The shared SDSZ service uses bcrypt's first-72-byte password format.
-        # bcrypt 5 raises for longer input unless compatibility is explicit.
-        return bcrypt.checkpw(password.encode("utf-8")[:72], expected_hex.encode("ascii"))
-    except (ValueError, TypeError):
+        # The shared SDSZ database uses bcrypt. Preserve the legacy 72-byte
+        # verification semantics across bcrypt 4/5; never silently truncate NEW passwords.
+        encoded = password.encode("utf-8")[:72]
+        valid_hash = isinstance(expected_hex, str) and bool(re.fullmatch(r"\$2[aby]\$(?:0[4-9]|1[0-6])\$[./A-Za-z0-9]{53}", expected_hex))
+        matched = bcrypt.checkpw(encoded, (expected_hex if valid_hash else DUMMY_PASSWORD_HASH).encode("ascii"))
+        return bool(valid_hash and matched)
+    except (ValueError, TypeError, UnicodeError):
         return False
+
+
+def validate_new_password(password: object) -> None:
+    if not isinstance(password, str) or not 8 <= len(password) <= 128:
+        raise ValueError("密码长度需为 8–128 位")
+    try:
+        size = len(password.encode("utf-8"))
+    except UnicodeError:
+        raise ValueError("密码包含无效字符") from None
+    if size > 72:
+        raise ValueError("密码的 UTF-8 编码不能超过 72 字节（中文通常占 3 字节）")
 
 
 def user_preview_id(user_id: str) -> str:
@@ -816,6 +823,7 @@ def published_site_slugs_on_disk() -> dict[str, str]:
 def initialize_database() -> None:
     if not NEON_DATABASE_URL:
         sys.exit("缺少 Neon 连接串：请设置 NEON_DATABASE_URL 环境变量，或在 ~/Project/sdszwebsite/.env 写入 DATABASE_URL=...")
+    local_storage.verify_configured_database(neon_db)
     # "User" 属于 sdszwebsite，禁止 CREATE/ALTER。
     ddl = """
     CREATE TABLE IF NOT EXISTS hatchery_user_extras(
@@ -965,7 +973,7 @@ def initialize_database() -> None:
             for statement in ddl.split(";"):
                 if statement.strip():
                     cur.execute(statement)
-            cur.execute(login_links.SCHEMA)
+            cur.execute(local_storage.login_link_schema(login_links.SCHEMA))
             cur.execute(personal_api.SCHEMA)
         gallery.initialize(conn, published_site_slugs_on_disk())
     AI_JOB_STORE.initialize()
@@ -1173,6 +1181,10 @@ if not NEON_DATABASE_URL:
     NEON_DATABASE_URL = os.environ.get("NEON_DATABASE_URL", "")
 HOST = os.environ.get("ALCHEMY_HATCHERY_HOST", "127.0.0.1").strip() or "127.0.0.1"
 SECURE_COOKIES = os.environ.get("ALCHEMY_HATCHERY_SECURE_COOKIES", "false").strip().lower() in ("1", "true", "yes", "on")
+# Only these peers may assert the external scheme/client IP. Proxies MUST
+# overwrite X-Forwarded-Proto and X-Real-IP, rather than append user input.
+TRUSTED_PROXIES = tuple(ipaddress.ip_network(item.strip()) for item in os.environ.get(
+    "ALCHEMY_HATCHERY_TRUSTED_PROXIES", "127.0.0.1/32,::1/128").split(",") if item.strip())
 # 发布站点的域名体系：SITE_BASE_DOMAIN 是新发布链接使用的主域名；
 # SITE_HOST_DOMAINS 是接受“子域名即站点”路由的全部域名（旧域名保留其中，已发布链接不会断）。
 SITE_BASE_DOMAIN = os.environ.get("ALCHEMY_HATCHERY_SITE_BASE_DOMAIN", "hatchery.mizusumi.com").strip().lower() or "hatchery.mizusumi.com"
@@ -1219,11 +1231,27 @@ class AIchemyHatcheryHandler(SimpleHTTPRequestHandler):
         print(f"[{self.log_date_time_string()}] {fmt % args}", flush=True)
 
     def request_is_https(self) -> bool:
-        return SECURE_COOKIES or self.headers.get("X-Forwarded-Proto", "").split(",")[0].strip().lower() == "https"
+        return isinstance(getattr(self, "connection", None), ssl.SSLSocket) or (
+            self.trusted_proxy() and self.headers.get("X-Forwarded-Proto", "").strip().lower() == "https")
+
+    def trusted_proxy(self) -> bool:
+        try:
+            address = ipaddress.ip_address(self.client_address[0])
+            return any(address in network for network in TRUSTED_PROXIES)
+        except (ValueError, IndexError, TypeError):
+            return False
+
+    def client_ip(self) -> str:
+        if self.trusted_proxy():
+            try:
+                return str(ipaddress.ip_address(self.headers.get("X-Real-IP", "")))
+            except ValueError:
+                pass
+        return self.client_address[0] if self.client_address else "unknown"
 
     def cookie_security(self) -> str:
         """反向代理已是 HTTPS 时也补上 Secure，避免会话 Cookie 走明文（Cookie 属性缺陷）。"""
-        return "; Secure" if self.request_is_https() else ""
+        return "; Secure" if SECURE_COOKIES or self.request_is_https() else ""
 
     def request_host(self) -> str:
         return self.headers.get("Host", "").split(",")[0].strip().lower()
@@ -1231,14 +1259,62 @@ class AIchemyHatcheryHandler(SimpleHTTPRequestHandler):
     def same_origin_request(self) -> bool:
         """CSRF 防护：Cookie 虽是 SameSite=Strict，但用户发布的站点位于站点子域名下，
         能借浏览器带上控制台 Cookie 发起写请求。"""
-        host = self.request_host()
+        if self.headers.get("Sec-Fetch-Site", "") in ("same-site", "cross-site"):
+            return False
+        target = f"{'https' if self.request_is_https() else 'http'}://{self.request_host()}"
         origin = self.headers.get("Origin", "").strip()
-        if origin:
-            return origin.lower() != "null" and urlparse(origin).netloc.lower() == host
         referer = self.headers.get("Referer", "").strip()
-        if referer:
-            return urlparse(referer).netloc.lower() == host
-        return True  # 非浏览器客户端不会带 Origin/Referer
+        if not origin and not referer:
+            return True  # Auth endpoints separately require explicit request provenance.
+        try:
+            source, expected = urlparse(origin or referer), urlparse(target)
+            def authority(url):
+                return url.scheme, url.hostname, url.port or (443 if url.scheme == 'https' else 80)
+            return (source.scheme in ("https", "http") and not source.username and not source.password
+                    and not source.fragment and (not origin or not (source.path or source.query))
+                    and authority(source) == authority(expected))
+        except ValueError:
+            return False
+
+    def auth_request_allowed(self) -> bool:
+        # WebCrypto is only available on HTTPS / loopback. Never accept plaintext
+        # fallback or a cross-origin simple form POST when JavaScript fails.
+        host = urlparse(f"http://{self.request_host()}").hostname
+        local = (not SECURE_COOKIES and host in ("localhost", "127.0.0.1", "::1")
+                 and ipaddress.ip_address(self.client_address[0]).is_loopback
+                 and not self.headers.get("X-Forwarded-Proto") and not self.headers.get("X-Real-IP"))
+        if not self.request_is_https() and not local:
+            self.send_json({"error": "请使用 HTTPS 安全连接登录"}, 403)
+            return False
+        if (not self.same_origin_request()
+                or not (self.headers.get("Origin") or self.headers.get("Referer")
+                        or self.headers.get("X-Hatchery-Request") == "1")
+                or self.headers.get("Content-Type", "").split(";", 1)[0].strip().lower() != "application/json"):
+            self.send_json({"error": "请求来源或格式不被允许"}, 403)
+            return False
+        return True
+
+    def auth_binding(self, purpose: str) -> str:
+        token = (self.console_token() or "") if purpose == "change-password" else ""
+        return hashlib.sha256(json.dumps([self.client_ip(), self.request_host(), token]).encode()).hexdigest()
+
+    def handle_auth_challenge(self) -> None:
+        if not AUTH_LIMITER.allow(("challenge", self.client_ip(), 60, 300)):
+            self.send_json({"error": "安全登录请求过于频繁，请稍后再试"}, 429, {"Retry-After": "300"})
+            return
+        data = self.read_json(1024)
+        purpose = data.get("purpose")
+        if purpose not in ("login", "change-password"):
+            raise ValueError("安全请求类型无效")
+        if purpose == "change-password" and not self.require_console_user():
+            return
+        self.send_json(AUTH_ENVELOPES.issue(purpose, self.auth_binding(purpose)))
+
+    def read_credentials(self, purpose: str) -> dict:
+        data = self.read_json(16_000)
+        if set(data) != {"envelope"}:
+            raise ValueError("请刷新页面后使用加密登录")
+        return AUTH_ENVELOPES.open(data["envelope"], purpose, self.auth_binding(purpose))
 
     def end_headers(self) -> None:
         static_path = getattr(self, '_console_static_path', None) or urlparse(self.path).path
@@ -1347,7 +1423,12 @@ class AIchemyHatcheryHandler(SimpleHTTPRequestHandler):
         # 未登录接口用更小的上限，避免单请求吃掉内存（拒绝服务）
         if length <= 0 or length > max_bytes:
             raise ValueError("请求内容为空或过大")
-        return json.loads(self.rfile.read(length).decode("utf-8"))
+        if self.headers.get("Transfer-Encoding"):
+            raise ValueError("不支持此请求编码")
+        data = json.loads(self.rfile.read(length).decode("utf-8"))
+        if not isinstance(data, dict):
+            raise ValueError("请求内容必须是 JSON 对象")
+        return data
 
     def console_token(self) -> str | None:
         cookie = SimpleCookie()
@@ -1356,7 +1437,7 @@ class AIchemyHatcheryHandler(SimpleHTTPRequestHandler):
         except Exception:
             return None
         token = cookie.get("alchemy_hatchery_console_session")
-        return token.value if token else None
+        return token.value if token and re.fullmatch(r"[A-Za-z0-9_-]{43,48}", token.value) else None
 
     def console_user(self) -> dict | None:
         token = self.console_token()
@@ -1378,6 +1459,7 @@ class AIchemyHatcheryHandler(SimpleHTTPRequestHandler):
         if not row:
             return None
         user = dict(row)
+        user.pop("password", None)
         user["expires_at"] = user.pop("session_expires_at", None)
         user["token_hash"] = user.pop("session_token_hash", None)
         user["username"] = user.get("name")
@@ -1404,7 +1486,7 @@ class AIchemyHatcheryHandler(SimpleHTTPRequestHandler):
         created_at = utc_now()
         max_age = CONSOLE_SESSION_DAYS * 86400 if remember else 12 * 3600
         expires_at = created_at + (timedelta(days=CONSOLE_SESSION_DAYS) if remember else timedelta(hours=12))
-        ip_address = client_ip(self.client_address, self.headers)
+        ip_address = self.client_ip()
         user_agent = self.headers.get("User-Agent", "")[:300]
         with neon_db() as conn:
             with conn.cursor() as cur:
@@ -1428,7 +1510,7 @@ class AIchemyHatcheryHandler(SimpleHTTPRequestHandler):
         expires = now + timedelta(seconds=max_age)
         params = {'uid': str(verified_user['id']), 'password': verified_user['password'],
                   'token': token_hash, 'now': iso_time(now), 'expires': iso_time(expires),
-                  'ip': client_ip(self.client_address, self.headers), 'agent': self.headers.get('User-Agent', '')[:300]}
+                  'ip': self.client_ip(), 'agent': self.headers.get('User-Agent', '')[:300]}
         last_login = user_column_name('lastLoginAt')
         # Recheck password/status after bcrypt: a concurrent revoke or password
         # change must not create a new authenticated session from the stale row.
@@ -1514,36 +1596,28 @@ class AIchemyHatcheryHandler(SimpleHTTPRequestHandler):
         normalized_password = str(password or "")
         if not USERNAME_PATTERN.fullmatch(normalized_username):
             raise ValueError("用户名需为 3–32 位字母、数字、下划线或短横线")
-        if len(normalized_password) < 8 or len(normalized_password) > 128:
-            raise ValueError("密码长度需为 8–128 位")
+        validate_new_password(normalized_password)
         return normalized_username, normalized_password
 
     def login_is_limited(self) -> bool:
-        address = client_ip(self.client_address, self.headers)
-        cutoff = time.time() - 300
-        with LOGIN_ATTEMPTS_LOCK:
-            recent = [item for item in LOGIN_ATTEMPTS.get(address, []) if item > cutoff]
-            LOGIN_ATTEMPTS[address] = recent
-            return len(recent) >= 10
-
-    def record_login_failure(self) -> None:
-        address = client_ip(self.client_address, self.headers)
-        with LOGIN_ATTEMPTS_LOCK:
-            LOGIN_ATTEMPTS.setdefault(address, []).append(time.time())
-
-    def clear_login_failures(self) -> None:
-        address = client_ip(self.client_address, self.headers)
-        with LOGIN_ATTEMPTS_LOCK:
-            LOGIN_ATTEMPTS.pop(address, None)
+        return not AUTH_LIMITER.allow(("login-ip", self.client_ip(), 30, 300))
 
     def handle_auth_login(self) -> None:
         if self.login_is_limited():
-            self.send_json({"error": "登录尝试过于频繁，请 5 分钟后再试"}, 429)
+            self.send_json({"error": "登录尝试过于频繁，请 5 分钟后再试"}, 429, {"Retry-After": "300"})
             return
-        data = self.read_json(64_000)  # 未登录接口限制请求体大小，避免内存型拒绝服务
-        identifier = str(data.get("identifier", "") or data.get("username", "")).strip()
-        password = str(data.get("password", ""))
-        remember = bool(data.get("remember", True))
+        data = self.read_credentials("login")
+        identifier = data.get("identifier", "") or data.get("username", "")
+        password = data.get("password", "")
+        remember = data.get("remember", True)
+        if (not isinstance(identifier, str) or not 1 <= len(identifier.strip()) <= 254
+                or not isinstance(password, str) or not 1 <= len(password) <= 128
+                or not isinstance(remember, bool)):
+            raise ValueError("登录信息格式无效")
+        identifier = identifier.strip()
+        if not AUTH_LIMITER.allow(("login-identifier", identifier.casefold(), 10, 300)):
+            self.send_json({"error": "登录尝试过于频繁，请 5 分钟后再试"}, 429, {"Retry-After": "300"})
+            return
         row = None
         with neon_db(autocommit=True) as conn:
             with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
@@ -1552,26 +1626,23 @@ class AIchemyHatcheryHandler(SimpleHTTPRequestHandler):
                     (identifier, identifier, identifier),
                 )
                 row = cur.fetchone()
-        # Always verify against bcrypt even when user doesn't exist (timing safety)
-        _dummy_hash = "$2a$12$za1.vQf.3iQH5HltnMbzqOfFBZdLmew8nOKJWJaq7IhqcjZzSyXhy"
-        stored_hash = row["password"] if row else _dummy_hash
-        if not password_matches(password, "", stored_hash, 0):
-            self.record_login_failure()
-            self.send_json({"error": "用户名或密码错误"}, 401)
+        # Account-ID limits also cover switching between username/email/campus ID.
+        account_key = str(row["id"]) if row else "missing:" + identifier.casefold()
+        if not AUTH_LIMITER.allow(("login-account", account_key, 10, 300)):
+            self.send_json({"error": "登录尝试过于频繁，请 5 分钟后再试"}, 429, {"Retry-After": "300"})
             return
-        if not row:
-            self.record_login_failure()
+        matched = password_matches(password, "", row["password"] if row else None)
+        if not matched or not row:
             self.send_json({"error": "用户名或密码错误"}, 401)
             return
         if row_value(row, "bannedUntil") is not None:
             self.send_json({"error": "此账号已被管理员停用"}, 403)
             return
-        self.clear_login_failures()
         self.complete_console_login(row, remember)
 
     def handle_groovin_registration(self, operation: str) -> None:
         data = groovin_registration.validate(operation, self.read_json(16_000))
-        identity = client_ip(self.client_address, self.headers)
+        identity = self.client_ip()
         limit = 30 if operation == 'campus' else 10
         if rate_limit_hit('groovin-' + operation, identity, limit, 300):
             self.send_json({'error': '操作过于频繁，请稍后再试', 'retryAfter': 300}, 429, {'Retry-After': '300'})
@@ -1730,11 +1801,13 @@ class AIchemyHatcheryHandler(SimpleHTTPRequestHandler):
         user = self.require_console_user()
         if not user:
             return
-        data = self.read_json()
-        old_password = str(data.get("oldPassword", ""))
-        new_password = str(data.get("newPassword", ""))
-        if len(new_password) < 8 or len(new_password) > 128:
-            raise ValueError("新密码长度需为 8–128 位")
+        if not AUTH_LIMITER.allow(("change-password", str(user["id"]), 5, 300)):
+            self.send_json({"error": "修改密码尝试过于频繁，请 5 分钟后再试"}, 429, {"Retry-After": "300"})
+            return
+        data = self.read_credentials("change-password")
+        old_password = data.get("oldPassword", "")
+        new_password = data.get("newPassword", "")
+        validate_new_password(new_password)
         with neon_db() as conn:
             with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
                 cur.execute('SELECT * FROM "User" WHERE id = %s', (user["id"],))
@@ -2302,8 +2375,12 @@ class AIchemyHatcheryHandler(SimpleHTTPRequestHandler):
             if not self.same_origin_request():
                 self.send_json({"error": "请求来源不被允许"}, 403)
                 return
+            if path.startswith("/api/auth/") and not self.auth_request_allowed():
+                return
             if path == login_links.API_PATH:
                 login_links.handle_redeem(self, neon_db)
+            elif path == "/api/auth/challenge":
+                self.handle_auth_challenge()
             elif path == "/api/auth/login":
                 self.handle_auth_login()
             elif path == "/api/auth/campus":
@@ -3034,14 +3111,13 @@ class AIchemyHatcheryHandler(SimpleHTTPRequestHandler):
                     (username, site_username),
                 )
                 row = cur.fetchone()
-        if not row or not password_matches(password, "", row["password_hash"], 0):
-            self.record_login_failure()
+        matched = password_matches(password, "", row["password_hash"] if row else None)
+        if not row or not matched:
             self.send_json({"error": "账号或密码错误"}, 401)
             return
         if row["status"] != "active":
             self.send_json({"error": "该账号已被停用，请联系站点管理员"}, 403)
             return
-        self.clear_login_failures()
         record_site_audit(site_username, str(row["username"]), "auth.login", str(row["username"]))
         self.send_json({"ok": True, "user": row["username"], "role": row["role"]}, headers=self.issue_site_session(site_username, int(row["id"])))
 
